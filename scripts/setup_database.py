@@ -18,7 +18,7 @@ load_dotenv(dotenv_path=dotenv_path)
 DB_HOST = os.getenv("DB_HOST")
 DB_PORT = os.getenv("DB_PORT")
 DB_NAME = os.getenv("DB_NAME")
-DB_USER = os.getenv("DB_USER")
+DB_USER = os.getenv("DB_USER") 
 DB_PASSWORD = os.getenv("DB_PASSWORD")
 
 # Directories for logging
@@ -31,12 +31,12 @@ log_file = os.path.join(LOGS_DIR, "setup_database.log")
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(levelname)s - %(message)s",
-    handlers=[
+    handlers=[ 
         logging.FileHandler(log_file),
         logging.StreamHandler()
     ]
-)
-
+)  
+# this test
 def create_database_and_tables():
     """
     Connects to PostgreSQL, creates the database if it doesn't exist,
