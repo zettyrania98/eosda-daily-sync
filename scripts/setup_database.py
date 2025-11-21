@@ -91,12 +91,15 @@ def create_database_and_tables():
 
         # Create 'fields' table
         logging.info("Creating 'fields' table.")
+        cur.execute("DROP TABLE IF EXISTS fields CASCADE;")
         cur.execute("""
             CREATE TABLE IF NOT EXISTS fields (
                 id SERIAL PRIMARY KEY,
                 eosda_field_id VARCHAR(255) UNIQUE NOT NULL,
                 name VARCHAR(255),
                 geometry GEOMETRY(Polygon, 4326) NOT NULL,
+                latitude REAL,
+                longitude REAL,
                 created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
             );
         """)
@@ -104,16 +107,23 @@ def create_database_and_tables():
 
         # Create 'satellite_images' table
         logging.info("Creating 'satellite_images' table.")
+        cur.execute("DROP TABLE IF EXISTS satellite_images CASCADE;")
         cur.execute("""
             CREATE TABLE IF NOT EXISTS satellite_images (
                 id SERIAL PRIMARY KEY,
                 field_id INTEGER NOT NULL REFERENCES fields(id),
-                index_type VARCHAR(50) NOT NULL,
                 image_date DATE NOT NULL,
-                file_path VARCHAR(512) NOT NULL,
+                ndvi_image TEXT,
+                ndre_image TEXT,
+                msavi_image TEXT,
+                reci_image TEXT,
+                ndvi_value REAL,
+                ndre_value REAL,
+                msavi_value REAL,
+                reci_value REAL,
                 eosda_reference VARCHAR(255),
                 downloaded_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-                UNIQUE (field_id, index_type, image_date)
+                UNIQUE (field_id, image_date)
             );
         """)
         logging.info("'satellite_images' table created (or already existed).")
@@ -126,7 +136,8 @@ def create_database_and_tables():
                 id SERIAL PRIMARY KEY,
                 field_id INTEGER NOT NULL REFERENCES fields(id),
                 datetime TIMESTAMP WITH TIME ZONE NOT NULL,
-                temperature_celsius REAL,
+                min_temperature_celsius REAL,
+                max_temperature_celsius REAL,
                 precipitation_mm REAL,
                 soil_moisture_percent REAL,
                 wind_speed_mps REAL,

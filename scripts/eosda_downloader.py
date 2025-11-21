@@ -10,6 +10,11 @@ import psycopg2
 from psycopg2 import sql
 from shapely.geometry import mapping, shape
 from shapely.wkb import dumps, loads 
+import io
+import rasterio
+import numpy as np
+from PIL import Image
+import matplotlib.cm as cm
 
 # --- Configuration ---
 # Load environment variables from the .env file
@@ -114,17 +119,25 @@ def get_field_info(eosda_field_id):
                 logging.error(f"No geometry found for field {eosda_field_id} from EOSDA API.")
                 return None, None
 
-            # FIX 1: GeoJSON insertion to resolve 'Invalid endian flag' error
-            # Convert GeoJSON dict to a JSON string for PostGIS
-            geometry_geojson_str = json.dumps(field_geometry_geojson)
+            # Calculate centroid
+            geom_shape = shape(field_geometry_geojson)
+            centroid = geom_shape.centroid
+            latitude = centroid.y
+            longitude = centroid.x
 
-            # 3. Insert into local DB using ST_GeomFromGeoJSON
+            # Insert into local DB
             cur.execute(
-                sql.SQL("INSERT INTO fields (eosda_field_id, name, geometry) VALUES ({eosda_id}, {name}, ST_GeomFromGeoJSON({geometry})) RETURNING id;").format(
-                    eosda_id=sql.Literal(eosda_field_id),
-                    name=sql.Literal(field_name),
-                    geometry=sql.Literal(geometry_geojson_str)
-                )
+                """
+                INSERT INTO fields (eosda_field_id, name, geometry, latitude, longitude) 
+                VALUES (%s, %s, ST_GeomFromGeoJSON(%s), %s, %s)
+                ON CONFLICT (eosda_field_id) DO UPDATE
+                SET name = EXCLUDED.name,
+                    geometry = EXCLUDED.geometry,
+                    latitude = EXCLUDED.latitude,
+                    longitude = EXCLUDED.longitude
+                RETURNING id;
+                """,
+                (eosda_field_id, field_name, json.dumps(field_geometry_geojson), latitude, longitude)
             )
 
             internal_field_id = cur.fetchone()[0]
@@ -274,179 +287,260 @@ def create_bandmath_task(view_id, field_geometry, index_name, band_math_formula)
 
 def check_task_status(task_id):
     """
-    Check the status of a download task
+    Check the status of a download task with retries for network errors.
     """
     url = f"{API_BASE_URL}/api/gdw/api/{task_id}?api_key={API_KEY}"
-    headers = {
-        'x-api-key': API_KEY
-    }
+    headers = {'x-api-key': API_KEY}
     
+    max_retries = 3
+    for attempt in range(max_retries):
+        try:
+            response = requests.get(url, headers=headers)
+            response.raise_for_status()
+            
+            content_type = response.headers.get('Content-Type', '')
+            if 'binary/octet-stream' in content_type:
+                return response.content
+            
+            if response.text:
+                return response.json()
+            return None
+        except requests.exceptions.RequestException as e:
+            logging.warning(f"Network error checking task {task_id} (attempt {attempt + 1}/{max_retries}): {e}")
+            if attempt < max_retries - 1:
+                time.sleep(5) # Wait before retrying
+            else:
+                logging.error(f"Failed to check task status for {task_id} after {max_retries} attempts.")
+                return None
+        except json.JSONDecodeError as e:
+            logging.error(f"Error decoding JSON from task status response for {task_id}: {e}")
+            return None
+
+from PIL import Image
+import matplotlib.cm as cm
+
+def convert_tiff_to_png(tiff_data):
+    """
+    Converts TIFF data to a PNG image with a colormap.
+    """
     try:
-        response = requests.get(url, headers=headers)
-        response.raise_for_status()
-        
-        content_type = response.headers.get('Content-Type', '')
+        with io.BytesIO(tiff_data) as data:
+            with rasterio.open(data) as src:
+                # Read the first band and handle NoData values
+                nodata_value = src.nodata
+                band = src.read(1).astype(float)
+                if nodata_value is not None:
+                    band[band == nodata_value] = np.nan
 
-        
-        if 'binary/octet-stream' in content_type:
-            return response.content
-        
-        if response.text:
-            return response.json()
-        return None
-    except requests.exceptions.RequestException as e:
-        logging.error(f"Error checking task status: {e}")
-        return None
-    except json.JSONDecodeError as e:
-        logging.error(f"Error decoding JSON from task status response: {e}")
+                # Normalize the data to 0-1 range for colormapping
+                if np.nanmin(band) < np.nanmax(band):
+                    band_normalized = (band - np.nanmin(band)) / (np.nanmax(band) - np.nanmin(band))
+                else:
+                    band_normalized = np.zeros_like(band)
+
+                # Apply a colormap (e.g., viridis)
+                colored_band = cm.viridis(band_normalized)[:, :, :3] * 255
+                colored_band = colored_band.astype(np.uint8)
+
+                # Create an image from the colored band
+                img = Image.fromarray(colored_band)
+
+                # Convert to PNG in-memory
+                png_buffer = io.BytesIO()
+                img.save(png_buffer, format="PNG")
+                return png_buffer.getvalue()
+    except Exception as e:
+        logging.error(f"Failed to convert TIFF to PNG: {e}")
         return None
 
-def download_bandmath_result(internal_field_id, eosda_field_id, index_type, date, task_id):
+def process_bandmath_result(task_id):
     """
-    Wait for bandmath task to complete, download the resulting .tiff image, and record in DB.
+    Waits for a bandmath task to complete, gets the TIFF data, calculates the mean value,
+    and returns both the mean value and the raw TIFF data.
     """
-    logging.info(f"Waiting for task {task_id} to complete for {index_type} image...")
+    logging.info(f"Waiting for task {task_id} to complete and process result...")
     
-    max_attempts = 60 # Maximum 5 minutes (60 * 5 seconds)
+    max_attempts = 60
     attempt = 0
     
     while attempt < max_attempts:
+        wait_for_rate_limit() # Add rate limiting to the check loop
         task_status = check_task_status(task_id)
         
         if not task_status:
             logging.error("Failed to get task status")
-            return False
-        
+            return None, None
+
+        image_data = None
         if isinstance(task_status, bytes):
-            # This is the image data
-            conn = get_db_connection()
-            if conn:
-                cur = conn.cursor()
-                try:
-                    cur.execute(
-                        """
-                        INSERT INTO satellite_images (field_id, index_type, image_date, eosda_reference, image_data)
-                        VALUES (%s, %s, %s, %s, %s)
-                        ON CONFLICT (field_id, index_type, image_date) DO UPDATE
-                        SET image_data = EXCLUDED.image_data, downloaded_at = CURRENT_TIMESTAMP;
-                        """,
-                        (internal_field_id, index_type, date, task_id, task_status)
-                    )
-                    conn.commit()
-                    logging.info(f"Image data for {eosda_field_id}_{index_type}_{date} recorded in DB.")
-                    return True
-                except psycopg2.Error as e:
-                    logging.error(f"Database error recording image data: {e}")
-                    if conn: conn.rollback()
-                    return False
-                finally:
-                    if cur: cur.close()
-                    if conn: conn.close()
-            return False
-
-
-        status = task_status.get('status')
-        
-        if status == 'Finished':
-            image_url = task_status.get('data') 
-            
+            image_data = task_status
+        elif task_status.get('status') == 'Finished':
+            image_url = task_status.get('data')
             if image_url and isinstance(image_url, str) and image_url.startswith('http'):
-                conn = None
-                cur = None
-                try:
-                    img_response = requests.get(image_url, stream=True)
-                    img_response.raise_for_status()
-
-                    # Instead of saving to file, get the content and store in DB
-                    image_content = img_response.content
-                    
-                    conn = get_db_connection()
-                    if conn:
-                        cur = conn.cursor()
-                        cur.execute(
-                            """
-                            INSERT INTO satellite_images (field_id, index_type, image_date, eosda_reference, image_data)
-                            VALUES (%s, %s, %s, %s, %s)
-                            ON CONFLICT (field_id, index_type, image_date) DO UPDATE
-                            SET image_data = EXCLUDED.image_data, downloaded_at = CURRENT_TIMESTAMP;
-                            """,
-                            (internal_field_id, index_type, date, task_id, image_content)
-                        )
-                        conn.commit()
-                        logging.info(f"Image data for {eosda_field_id}_{index_type}_{date} recorded in DB.")
-                    
-                    return True
-                except requests.exceptions.RequestException as e:
-                    logging.error(f"Error downloading image from URL {image_url}: {e}")
-                    if conn: conn.rollback()
-                    return False
-                except psycopg2.Error as e:
-                    logging.error(f"Database error recording image metadata: {e}")
-                    if conn: conn.rollback()
-                    return False
-                except Exception as e:
-                    logging.error(f"An unexpected error occurred during image download/save: {e}")
-                    if conn: conn.rollback()
-                    return False
-                finally:
-                    # Proper cursor and connection cleanup
-                    if cur: cur.close()
-                    if conn: conn.close()
+                max_retries = 3
+                for attempt in range(max_retries):
+                    try:
+                        img_response = requests.get(image_url, stream=True)
+                        img_response.raise_for_status()
+                        image_data = img_response.content
+                        break # Success
+                    except requests.exceptions.RequestException as e:
+                        logging.warning(f"Error downloading image from {image_url} (attempt {attempt + 1}/{max_retries}): {e}")
+                        if attempt < max_retries - 1:
+                            time.sleep(5)
+                        else:
+                            logging.error(f"Failed to download image from {image_url} after {max_retries} attempts.")
+                            return None, None
             else:
                 logging.error("No valid image URL in completed task data")
-                return False
-        
-        # FIX: Check for explicit failure states before continuing the loop
-        elif status in ['Failed', 'Error', 'Canceled']:
-            logging.error(f"Task explicitly failed with status: {status}")
-            return False
-        
-        # If the status is not Finished, Failed, Error, or Canceled, it must still be running/pending.
-        # We continue the loop and increment the attempt count.
-        elif status in ['created', 'started']:
-            logging.info(f"Task {task_id} is still {status}. Attempt {attempt + 1}/{max_attempts}.")
+                return None, None
+        elif task_status.get('status') in ['Failed', 'Error', 'Canceled']:
+            logging.error(f"Task explicitly failed with status: {task_status.get('status')}")
+            return None, None
+        elif task_status.get('status') in ['created', 'started']:
+            logging.info(f"Task {task_id} is still {task_status.get('status')}. Attempt {attempt + 1}/{max_attempts}.")
             attempt += 1
             time.sleep(5)
-            # The loop continues to the next iteration here
-        
+            continue
         else:
-            # Catch any unknown status after running through known states
-            logging.error(f"Task failed due to unknown status: {status}")
-            return False
-    
-    logging.error("Task timed out")
-    return False
+            logging.error(f"Task failed due to unknown status: {task_status}")
+            return None, None
 
-def get_weather_data(internal_field_id, eosda_field_id, date_start, date_end):
+        if image_data:
+            try:
+                with io.BytesIO(image_data) as data:
+                    with rasterio.open(data) as src:
+                        nodata_value = src.nodata
+                        band1 = src.read(1).astype(float)
+                        if nodata_value is not None:
+                            band1[band1 == nodata_value] = np.nan
+                        band1[np.isinf(band1)] = np.nan
+                        
+                        mean_value = np.nanmean(band1)
+                        logging.info(f"Calculated mean value for task {task_id}: {mean_value}")
+                        return float(mean_value), image_data
+            except Exception as e:
+                logging.error(f"Failed to process image data for task {task_id}: {e}")
+                return None, None
+    
+    logging.error(f"Task {task_id} timed out.")
+    return None, None
+
+def store_satellite_data(internal_field_id, image_date, eosda_reference, index_values, png_images):
+    """
+    Saves PNG images to disk and inserts or updates a record in the satellite_images table 
+    with all vegetation index values and their corresponding image file paths.
+    """
+    logging.info(f"Storing satellite data and image paths for field {internal_field_id} on {image_date}.")
+    
+    # Sanitize the eosda_reference to make it a valid filename component
+    safe_eosda_reference = eosda_reference.replace('/', '_')
+
+    image_paths = {}
+    for index_name, png_data in png_images.items():
+        if png_data:
+            # Create a unique filename
+            file_name = f"{image_date}_{safe_eosda_reference}_{index_name}.png"
+            file_path = os.path.join(IMAGES_DIR, file_name)
+            
+            try:
+                with open(file_path, "wb") as f:
+                    f.write(png_data)
+                # Store the relative path for the database
+                image_paths[index_name] = os.path.join("images", file_name).replace("\\", "/")
+                logging.info(f"Successfully saved {index_name} image to {file_path}")
+            except IOError as e:
+                logging.error(f"Failed to save {index_name} image to {file_path}: {e}")
+                image_paths[index_name] = None
+        else:
+            image_paths[index_name] = None
+
+    conn = None
+    cur = None
+    try:
+        conn = get_db_connection()
+        if not conn:
+            return False
+        
+        cur = conn.cursor()
+        
+        cur.execute(
+            """
+            INSERT INTO satellite_images (
+                field_id, image_date, eosda_reference, 
+                ndvi_value, ndre_value, msavi_value, reci_value,
+                ndvi_image, ndre_image, msavi_image, reci_image
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (field_id, image_date) DO UPDATE
+            SET eosda_reference = EXCLUDED.eosda_reference,
+                ndvi_value = EXCLUDED.ndvi_value,
+                ndre_value = EXCLUDED.ndre_value,
+                msavi_value = EXCLUDED.msavi_value,
+                reci_value = EXCLUDED.reci_value,
+                ndvi_image = EXCLUDED.ndvi_image,
+                ndre_image = EXCLUDED.ndre_image,
+                msavi_image = EXCLUDED.msavi_image,
+                reci_image = EXCLUDED.reci_image,
+                downloaded_at = CURRENT_TIMESTAMP;
+            """,
+            (
+                internal_field_id,
+                image_date,
+                eosda_reference,
+                index_values.get("NDVI"),
+                index_values.get("NDRE"),
+                index_values.get("MSAVI"),
+                index_values.get("RECI"),
+                image_paths.get("NDVI"),
+                image_paths.get("NDRE"),
+                image_paths.get("MSAVI"),
+                image_paths.get("RECI")
+            )
+        )
+        
+        conn.commit()
+        logging.info(f"Successfully stored satellite data and image paths for field {internal_field_id} on {image_date}.")
+        return True
+    except psycopg2.Error as e:
+        logging.error(f"Database error in store_satellite_data: {e}")
+        if conn: conn.rollback()
+        return False
+    except Exception as e:
+        logging.error(f"An unexpected error occurred in store_satellite_data: {e}")
+        if conn: conn.rollback()
+        return False
+    finally:
+        if cur: cur.close()
+        if conn: conn.close()
+
+def get_weather_data(internal_field_id, eosda_field_id, field_geometry, date_start, date_end):
     """
     Retrieve weather and environmental data for a field and store in DB.
+    This function now uses the /weather/forecast-history endpoint to get more detailed hourly data.
     """
-    logging.info(f"Fetching weather data for field {eosda_field_id} from {date_start} to {date_end}")
+    logging.info(f"Fetching detailed historical weather data for field {eosda_field_id} from {date_start} to {date_end}")
     
-    # FIX 3: Corrected API path based on documentation: /weather/historical-high-accuracy/{field_id}
-    url = f"{API_BASE_URL}/weather/historical-high-accuracy/{eosda_field_id}" 
+    # Use the /weather/forecast-history endpoint which explicitly takes geometry
+    url = f"{API_BASE_URL}/weather/forecast-history?api_key={API_KEY}" 
     headers = {
-        'x-api-key': API_KEY,
         'Content-Type': 'application/json'
     }
     
-    # Updated payload structure to match documentation example for historical weather
     payload = {
-        "params": {
-            "date_start": date_start,
-            "date_end": date_end,
-            # We remove the custom "parameters" list as historical-high-accuracy returns fixed metrics
-        }
+        "start_date": date_start,
+        "end_date": date_end,
+        "geometry": field_geometry # Pass geometry as a dictionary
     }
     
     conn = None
-    cur = None # Initialize cursor
+    cur = None
     try:
         response = requests.post(url, headers=headers, json=payload)
         response.raise_for_status()
         weather_data_response = response.json()
         
-        # The historical-high-accuracy endpoint returns a list of daily records
+        # This endpoint returns a list of hourly records
         weather_records = weather_data_response if isinstance(weather_data_response, list) else []
 
         if not weather_records:
@@ -457,58 +551,75 @@ def get_weather_data(internal_field_id, eosda_field_id, date_start, date_end):
         if not conn: return False
         cur = conn.cursor()
         
-        # NOTE: The documentation shows daily data with min/max, not hourly with all parameters.
-        # We will map the returned fields (rainfall, temperature_min, temperature_max, date) to your schema.
-        
+        insert_count = 0
         for record in weather_records:
+            logging.info(f"Processing weather record: {record}")
+            # The datetime is in the 'date' field for daily data
             record_date_str = record.get('date')
             if not record_date_str:
-                logging.warning(f"Skipping weather record due to missing date: {record}")
+                logging.warning(f"Skipping weather record due to missing 'date': {record}")
                 continue
             
             try:
-                # We use the date from the API, and assume 00:00:00 time for daily record insertion
-                record_datetime = datetime.fromisoformat(record_date_str + 'T00:00:00+00:00') 
-            except ValueError:
+                # Parse the date string directly
+                record_datetime = datetime.fromisoformat(record_date_str)
+            except (ValueError, TypeError):
                 logging.warning(f"Could not parse date '{record_date_str}'. Skipping record.")
                 continue
 
-            # Map the historical-high-accuracy API response fields to your DB schema
+            # Map the API response fields to the DB schema defensively
             temperature_min = record.get('temperature_min')
             temperature_max = record.get('temperature_max')
-            # precipitation is returned as 'rainfall'
-            precipitation = record.get('rainfall') 
             
-            # Use max temperature for the main temperature field and precipitation for the precipitation field.
+            # Check for precipitation or rainfall
+            precipitation = record.get('precipitation', record.get('rainfall'))
+
+            # Check for nested wind speed or top-level wind_speed
+            wind = record.get('wind')
+            if isinstance(wind, dict):
+                wind_speed = wind.get('speed')
+            else:
+                wind_speed = record.get('wind_speed')
+
+            humidity = record.get('humidity')
+            if humidity is None:
+                logging.warning(f"Humidity not found in weather record. Vapour pressure: {record.get('vapour_pressure')}")
+
+            cloud_cover = record.get('cloudiness')
+            if cloud_cover is None:
+                logging.warning("Cloudiness not found in weather record.")
             
             cur.execute(
                 """
-                INSERT INTO weather_data (field_id, datetime, temperature_celsius, precipitation_mm)
-                VALUES (%s, %s, %s, %s)
+                INSERT INTO weather_data (
+                    field_id, datetime, min_temperature_celsius, max_temperature_celsius, 
+                    precipitation_mm, wind_speed_mps, humidity_percent, cloud_cover_percent
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (field_id, datetime) DO UPDATE
-                SET temperature_celsius = EXCLUDED.temperature_celsius,
-                    precipitation_mm = EXCLUDED.precipitation_mm;
+                SET min_temperature_celsius = EXCLUDED.min_temperature_celsius,
+                    max_temperature_celsius = EXCLUDED.max_temperature_celsius,
+                    precipitation_mm = EXCLUDED.precipitation_mm,
+                    wind_speed_mps = EXCLUDED.wind_speed_mps,
+                    humidity_percent = EXCLUDED.humidity_percent,
+                    cloud_cover_percent = EXCLUDED.cloud_cover_percent;
                 """,
-                # We use temperature_max for the main temperature column
-                (internal_field_id, record_datetime, temperature_max, precipitation)
+                (
+                    internal_field_id, record_datetime, temperature_min, temperature_max, 
+                    precipitation, wind_speed, humidity, cloud_cover
+                )
             )
+            insert_count += 1
         
-        # All inserts are done, now commit once
-        try:
-            conn.commit() 
-            logging.info(f"Successfully inserted/updated {len(weather_records)} weather records (daily max temp/rainfall) for field {eosda_field_id} into DB.")
-            return True
-        except psycopg2.Error as commit_err:
-            logging.error(f"FATAL DB COMMIT ERROR for {eosda_field_id}: {commit_err}")
-            if conn: conn.rollback()
-            return False
+        conn.commit() 
+        logging.info(f"Successfully inserted/updated {insert_count} hourly weather records for field {eosda_field_id} into DB.")
+        return True
             
     except requests.exceptions.RequestException as e:
         logging.error(f"Error fetching weather data from EOSDA API for {eosda_field_id}: {e}")
         if conn: conn.rollback()
         return False
     except psycopg2.Error as e:
-        # This catches errors during the cur.execute loop (e.g., data type mismatch)
         logging.error(f"Database error inserting weather data for {eosda_field_id}: {e}")
         if conn: conn.rollback()
         return False
@@ -517,62 +628,138 @@ def get_weather_data(internal_field_id, eosda_field_id, date_start, date_end):
         if conn: conn.rollback()
         return False
     finally:
-        # Proper cursor and connection cleanup
         if cur: cur.close()
         if conn: conn.close()
 
 def process_field(eosda_field_id, start_date, date_end):
     """
-    Process a single field: download images and weather data.
+    Process a single field: calculate and store vegetation index values, PNG images, and weather data.
     """
     logging.info(f"\n{'='*50}")
     logging.info(f"Processing Field ID: {eosda_field_id}")
     logging.info(f"{'='*50}\n")
 
-    # --- Index Formulas for Sentinel-2 ---
     BAND_MATH_FORMULAS = {
         "NDVI": "(B08-B04)/(B08+B04)",
         "NDRE": "(B08-B05)/(B08+B05)",
-        "MSAVI": "(2 * B08 + 1 - sqrt((2 * B08 + 1)^2 - 8 * (B08 - B04))) / 2",
+        "MSAVI": "(2 * B08 + 1 - sqrt((2 * B08 + 1)**2 - 8 * (B08 - B04))) / 2",
         "RECI": "(B08 / B05) - 1"
     }
     
-    # Get field information (from DB or API, then stored in DB)
     internal_field_id, field_geometry = get_field_info(eosda_field_id)
     if internal_field_id is None or field_geometry is None:
-        logging.error(f"Could not get field info or geometry for {eosda_field_id}, skipping...")
+        logging.error(f"Could not get field info for {eosda_field_id}, skipping...")
         return
     
-    # Search for available scenes (Now with retry logic)
     scenes = search_available_scenes(eosda_field_id, start_date, date_end, sensors=["sentinel2"])
     
     if not scenes:
         logging.warning(f"No scenes found for field {eosda_field_id}")
     else:
-        # --- Download Images ---
-        for scene in scenes[:3]: # Process up to 3 most recent scenes
+        for scene in scenes[:3]:
             view_id = scene.get('view_id')
             date = scene.get('date')
             cloud = scene.get('cloud', 100)
             
-            # Application-side filtering (since API filter is now set to 100)
             if cloud > 30:
                 logging.info(f"Skipping scene from {date} due to high cloud coverage: {cloud}%")
                 continue
             
             logging.info(f"Processing scene from {date} (cloud: {cloud}%) with view_id: {view_id}")
             
+            index_values = {}
+            tiff_data_map = {}
+            
             for index_name, formula in BAND_MATH_FORMULAS.items():
                 wait_for_rate_limit()
                 task_id = create_bandmath_task(view_id, field_geometry, index_name, formula)
                 
                 if task_id:
-                    download_bandmath_result(internal_field_id, eosda_field_id, index_name, date, task_id)
+                    value, tiff_data = process_bandmath_result(task_id)
+                    if value is not None:
+                        index_values[index_name] = value
+                    if tiff_data is not None:
+                        tiff_data_map[index_name] = tiff_data
                     wait_for_rate_limit()
 
-    # --- Download Weather Data ---
-    get_weather_data(internal_field_id, eosda_field_id, start_date, date_end)
+            png_images = {}
+            for index_name, tiff_data in tiff_data_map.items():
+                png_data = convert_tiff_to_png(tiff_data)
+                if png_data:
+                    png_images[index_name] = png_data
+                    logging.info(f"Successfully converted {index_name} TIFF to PNG.")
+
+            if index_values and png_images:
+                store_satellite_data(internal_field_id, date, view_id, index_values, png_images)
+
+    get_weather_data(internal_field_id, eosda_field_id, field_geometry, start_date, date_end)
     wait_for_rate_limit()
+
+def verify_data(eosda_field_id):
+    """
+    Connects to the database and verifies that the data has been inserted correctly.
+    """
+    logging.info(f"--- Verifying data for field {eosda_field_id} ---")
+    
+    conn = None
+    cur = None
+    try:
+        conn = get_db_connection()
+        if not conn:
+            logging.error("Failed to connect to the database for verification.")
+            return
+
+        cur = conn.cursor()
+
+        # Verify fields table
+        cur.execute("SELECT id, latitude, longitude FROM fields WHERE eosda_field_id = %s;", (eosda_field_id,))
+        field_record = cur.fetchone()
+        if field_record:
+            logging.info(f"Verification - Field Record: {field_record}")
+        else:
+            logging.warning(f"Verification - Field {eosda_field_id} not found in fields table.")
+
+        # Verify satellite_images table
+        if field_record:
+            field_id = field_record[0]
+            cur.execute("""
+                SELECT image_date, ndvi_value, ndre_value, msavi_value, reci_value, 
+                       ndvi_image, ndre_image, msavi_image, reci_image 
+                FROM satellite_images 
+                WHERE field_id = %s;
+            """, (field_id,))
+            image_records = cur.fetchall()
+            if image_records:
+                logging.info(f"Verification - Found {len(image_records)} satellite image records.")
+                for record in image_records:
+                    logging.info(
+                        f"Verification - Satellite Image Record: Date={record[0]}, NDVI={record[1]}, NDRE={record[2]}, "
+                        f"MSAVI={record[3]}, RECI={record[4]}, NDVI_img_path='{record[5]}', NDRE_img_path='{record[6]}', "
+                        f"MSAVI_img_path='{record[7]}', RECI_img_path='{record[8]}'"
+                    )
+            else:
+                logging.warning(f"Verification - No satellite image records found for field_id {field_id}.")
+
+        # Verify weather_data table
+        if field_record:
+            field_id = field_record[0]
+            cur.execute("SELECT datetime, min_temperature_celsius, max_temperature_celsius, precipitation_mm, wind_speed_mps, humidity_percent, cloud_cover_percent FROM weather_data WHERE field_id = %s LIMIT 5;", (field_id,))
+            weather_records = cur.fetchall()
+            if weather_records:
+                logging.info(f"Verification - Found {len(weather_records)} weather data records (showing up to 5).")
+                for record in weather_records:
+                    logging.info(f"Verification - Weather Data Record: {record}")
+            else:
+                logging.warning(f"Verification - No weather data records found for field_id {field_id}.")
+
+    except psycopg2.Error as e:
+        logging.error(f"Database error during verification: {e}")
+    except Exception as e:
+        logging.error(f"An unexpected error occurred during verification: {e}")
+    finally:
+        if cur: cur.close()
+        if conn: conn.close()
+        logging.info("--- Verification complete ---")
 
 def main(field_ids, start_date, date_end): # <-- CRITICAL FIX: The parameter is 'date_end'
     """
@@ -600,6 +787,10 @@ def main(field_ids, start_date, date_end): # <-- CRITICAL FIX: The parameter is 
     logging.info("\n" + "="*50)
     logging.info("Download process completed!")
     logging.info("="*50)
+
+    # Verify the data for each field
+    for field_id in field_ids:
+        verify_data(field_id)
 
 if __name__ == "__main__":
     # --- Field IDs   ---
